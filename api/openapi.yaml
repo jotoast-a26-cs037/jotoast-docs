@@ -1,15 +1,23 @@
 openapi: 3.0.3
 info:
   title: Jotoast API
-  version: 1.0.0-draft
+  version: 1.1.0
   description: |
-    Kontrak API v1 (DRAFT) tim A26-CS037. Disepakati sebelum pengembangan; setiap perubahan menaikkan nomor versi.
+    Kontrak API v1.1 tim A26-CS037, disamakan dengan kode `jotoast-api` (Desember 2026).
+    Setiap perubahan menaikkan nomor versi.
     Backend publik (Express) memakai prefix /api/v1. Layanan AI (FastAPI) bersifat internal dan hanya dipanggil backend.
     Kunci API (Gemini, Telegram) hanya ada di backend dan layanan AI, tidak pernah di frontend.
+
+    Riwayat perubahan:
+    - 1.1.0: tambah GET /health dan PUT /uploads/local/{fileKey}; tambah kode error 429, 502, dan 404;
+      tambah field `effect`, `badge`, `sticker` pada Clip dan `price` pada /analyze-video;
+      koreksi bentuk `error` pada Content; catatan bahwa `clipOrder` belum memicu render ulang.
+    - 1.0.0-draft: kontrak awal.
 servers:
   - url: http://localhost:3000/api/v1
     description: Lokal
 tags:
+  - name: Sistem
   - name: Auth
   - name: Upload
   - name: Konten
@@ -18,10 +26,26 @@ tags:
 security:
   - bearerAuth: []
 paths:
+  /health:
+    get:
+      tags: [Sistem]
+      summary: Cek layanan hidup (publik)
+      security: []
+      responses:
+        '200':
+          description: Layanan berjalan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  service: { type: string, example: jotoast-api }
   /auth/login:
     post:
       tags: [Auth]
       summary: Masuk (2 akun pemilik, tanpa registrasi)
+      description: Dibatasi 10 percobaan per 15 menit per alamat IP.
       security: []
       requestBody:
         required: true
@@ -35,7 +59,7 @@ paths:
                 password: { type: string }
       responses:
         '200':
-          description: Berhasil masuk
+          description: Berhasil masuk (token JWT berlaku 8 jam)
           content:
             application/json:
               schema:
@@ -43,11 +67,16 @@ paths:
                 properties:
                   token: { type: string, description: JWT }
                   user: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
   /uploads/presign:
     post:
       tags: [Upload]
-      summary: Minta URL unggah langsung ke storage (presigned URL)
+      summary: Minta alamat unggah video (token sekali pakai, berlaku 15 menit)
+      description: |
+        Saat ini alamat unggah menunjuk ke API ini sendiri (`PUT /uploads/local/{fileKey}`).
+        Format yang diterima: video/mp4, video/quicktime, video/webm, image/png, image/jpeg.
       requestBody:
         required: true
         content:
@@ -57,28 +86,77 @@ paths:
               required: [filename, contentType, sizeBytes]
               properties:
                 filename: { type: string }
-                contentType: { type: string, example: video/mp4 }
-                sizeBytes: { type: integer }
-                durationSeconds: { type: number }
+                contentType:
+                  type: string
+                  enum: [video/mp4, video/quicktime, video/webm, image/png, image/jpeg]
+                sizeBytes: { type: integer, minimum: 1, description: Dibatasi MAX_UPLOAD_MB }
+                durationSeconds: { type: number, minimum: 0 }
       responses:
         '200':
-          description: URL unggah
+          description: Alamat unggah
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  uploadUrl: { type: string }
-                  fileKey: { type: string, description: Kunci berkas di storage }
-                  expiresInSeconds: { type: integer }
-        '400': { $ref: '#/components/responses/Error' }
+                  uploadUrl: { type: string, description: Alamat PUT lengkap dengan query token }
+                  fileKey: { type: string, description: Kunci berkas }
+                  expiresInSeconds: { type: integer, example: 900 }
+        '400':
+          description: VALIDATION_ERROR, UNSUPPORTED_FORMAT, atau FILE_TOO_LARGE
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Error' }
+  /uploads/local/{fileKey}:
+    put:
+      tags: [Upload]
+      summary: Unggah berkas ke fileKey (publik, wajib token dari /uploads/presign)
+      security: []
+      parameters:
+        - { name: fileKey, in: path, required: true, schema: { type: string } }
+        - { name: token, in: query, required: true, schema: { type: string }, description: Token dari /uploads/presign }
+      requestBody:
+        required: true
+        description: Isi berkas mentah. Header Content-Type harus salah satu format yang diizinkan.
+        content:
+          video/mp4:
+            schema: { type: string, format: binary }
+          video/quicktime:
+            schema: { type: string, format: binary }
+          video/webm:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+          image/jpeg:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fileKey: { type: string }
+        '400':
+          description: UNSUPPORTED_FORMAT atau VALIDATION_ERROR (berkas kosong)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Error' }
+        '502':
+          description: STORAGE_ERROR, gagal menyimpan ke penyimpanan
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
   /contents:
     get:
       tags: [Konten]
-      summary: Riwayat konten
+      summary: Riwayat konten (terbaru lebih dulu)
       parameters:
-        - { name: page, in: query, schema: { type: integer, default: 1 } }
-        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
       responses:
         '200':
           description: Daftar riwayat
@@ -91,6 +169,7 @@ paths:
                     type: array
                     items: { $ref: '#/components/schemas/Content' }
                   total: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
     post:
       tags: [Konten]
       summary: Buat konten baru (memulai job analisis dan render)
@@ -110,28 +189,35 @@ paths:
                   id: { type: string }
                   status: { $ref: '#/components/schemas/JobStatus' }
         '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
   /contents/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
     get:
       tags: [Konten]
       summary: Status dan hasil konten (dipoll frontend)
+      description: Field hasil (category, editingConcept, script, caption, videoUrl) hanya terisi saat status `berhasil`.
       responses:
         '200':
           description: Detail konten
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Content' }
+        '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
     patch:
       tags: [Konten]
       summary: Edit manual naskah, caption, atau urutan klip
-      description: Perubahan teks langsung tersimpan; perubahan urutan klip memicu render ulang.
+      description: |
+        Minimal satu field wajib diisi. Perubahan naskah dan caption langsung tersimpan.
+        `clipOrder` tersimpan, tetapi saat ini BELUM memicu render ulang (rencana pengembangan).
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
+              minProperties: 1
               properties:
                 script: { type: string }
                 caption: { type: string }
@@ -144,15 +230,21 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Content' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
     delete:
       tags: [Konten]
       summary: Hapus dari riwayat
       responses:
         '204': { description: Terhapus }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /contents/{id}/regenerate:
     post:
       tags: [Konten]
-      summary: Buat konsep editing baru (tanpa analisis ulang video)
+      summary: Buat konsep editing baru
+      description: Suntingan manual (naskah dan caption) direset. Hasil analisis diproses ulang dengan instruksi tambahan.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -161,7 +253,7 @@ paths:
             schema:
               type: object
               properties:
-                instruction: { type: string, description: Instruksi tambahan dari pemilik }
+                instruction: { type: string, description: Instruksi tambahan dari pemilik (boleh kosong) }
       responses:
         '202':
           description: Job baru dibuat
@@ -172,6 +264,9 @@ paths:
                 properties:
                   id: { type: string }
                   status: { $ref: '#/components/schemas/JobStatus' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /contents/{id}/retry:
     post:
       tags: [Konten]
@@ -179,7 +274,17 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        '202': { description: Job diulang }
+        '202':
+          description: Job diulang
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  status: { $ref: '#/components/schemas/JobStatus' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /contents/{id}/rating:
     post:
       tags: [Konten]
@@ -196,7 +301,18 @@ paths:
               properties:
                 rating: { type: string, enum: [sesuai, tidak_sesuai] }
       responses:
-        '200': { description: Tersimpan }
+        '200':
+          description: Tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  rating: { type: string, enum: [sesuai, tidak_sesuai] }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /contents/{id}/download:
     get:
       tags: [Konten]
@@ -212,6 +328,13 @@ paths:
                 type: object
                 properties:
                   downloadUrl: { type: string }
+        '400':
+          description: Video belum tersedia (status belum `berhasil` atau render gagal)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /settings:
     get:
       tags: [Pengaturan]
@@ -222,6 +345,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Settings' }
+        '401': { $ref: '#/components/responses/Error' }
     put:
       tags: [Pengaturan]
       summary: Ubah logo (fileKey hasil upload), slogan, dan gaya bahasa
@@ -235,6 +359,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Settings' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
   /classify:
     post:
       tags: [Layanan AI (internal)]
@@ -277,7 +403,7 @@ paths:
               required: [contentId, product, clips]
               properties:
                 contentId: { type: string }
-                product: { $ref: '#/components/schemas/ContentInput' }
+                product: { $ref: '#/components/schemas/AnalyzeProduct' }
                 clips:
                   type: array
                   items:
@@ -324,9 +450,15 @@ components:
             code:
               type: string
               description: |
-                Contoh: VALIDATION_ERROR, UNAUTHORIZED, NOT_FOUND, FILE_TOO_LARGE, UNSUPPORTED_FORMAT,
-                AI_UNAVAILABLE, QUOTA_EXCEEDED, INVALID_EDITING_JSON, RENDER_FAILED
+                Contoh: VALIDATION_ERROR, UNAUTHORIZED, TOO_MANY_REQUESTS, NOT_FOUND, FILE_TOO_LARGE,
+                UNSUPPORTED_FORMAT, STORAGE_ERROR, AI_UNAVAILABLE, QUOTA_EXCEEDED, INVALID_EDITING_JSON, RENDER_FAILED
             message: { type: string, description: Pesan yang jelas untuk pengguna }
+    JobError:
+      type: object
+      description: Kesalahan pada job (bidang `error` di Content). Bentuknya datar, bukan ErrorBody.
+      properties:
+        code: { type: string, example: AI_SERVICE_ERROR }
+        message: { type: string, example: Analisis video gagal. Silakan coba lagi. }
     User:
       type: object
       properties:
@@ -350,6 +482,16 @@ components:
           minItems: 1
           maxItems: 5
           items: { type: string, description: fileKey hasil upload }
+    AnalyzeProduct:
+      description: Data produk yang dikirim backend ke layanan AI. Sama dengan ContentInput ditambah `price` (opsional).
+      allOf:
+        - { $ref: '#/components/schemas/ContentInput' }
+        - type: object
+          properties:
+            price:
+              type: number
+              nullable: true
+              description: Harga dalam rupiah. Bila terisi, lencana harga muncul di klip terakhir. Belum diterima oleh POST /contents.
     Clip:
       type: object
       properties:
@@ -358,7 +500,10 @@ components:
         startSeconds: { type: number }
         endSeconds: { type: number }
         overlayText: { type: string }
-        transition: { type: string, example: fade }
+        transition: { type: string, example: fade, description: 'Contoh: cut, fade, flash, slide. Klip pertama selalu cut.' }
+        effect: { type: string, nullable: true, description: 'Efek visual klip, dipilih Gemini' }
+        badge: { type: string, nullable: true, example: Rp8.000, description: Lencana harga }
+        sticker: { type: string, nullable: true, example: COBA YUK!, description: Stiker pendek 1-2 kata }
     EditingConcept:
       type: object
       description: JSON konsep editing. Divalidasi backend sebelum render.
@@ -372,7 +517,7 @@ components:
           properties:
             track: { type: string }
             volume: { type: number }
-        totalDurationSeconds: { type: number, description: Sekitar 60-90 detik }
+        totalDurationSeconds: { type: number, description: Sekitar 22-30 detik }
     Content:
       type: object
       properties:
@@ -384,12 +529,12 @@ components:
         editingConcept: { $ref: '#/components/schemas/EditingConcept' }
         script: { type: string }
         caption: { type: string }
-        videoUrl: { type: string, description: URL video jadi 720x1280 }
+        videoUrl: { type: string, nullable: true, description: 'URL video jadi 720x1280. Bisa kosong bila render gagal; naskah dan caption tetap tersedia.' }
         rating: { type: string, enum: [sesuai, tidak_sesuai], nullable: true }
         error:
           nullable: true
           allOf:
-            - { $ref: '#/components/schemas/ErrorBody' }
+            - { $ref: '#/components/schemas/JobError' }
         createdAt: { type: string, format: date-time }
     Settings:
       type: object
